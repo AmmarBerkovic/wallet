@@ -1,0 +1,90 @@
+// Package testdb starts one MySQL container per test package and applies the
+// migration to it. Extracted when a second package needed the same twenty
+// seconds of setup; before that it was thirty lines in one TestMain.
+package testdb
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"testing"
+
+	_ "github.com/go-sql-driver/mysql"
+	"github.com/testcontainers/testcontainers-go"
+	tcmysql "github.com/testcontainers/testcontainers-go/modules/mysql"
+)
+
+// DB is the connection every test in the calling package shares. Valid only
+// between Run starting and Run returning.
+var DB *sql.DB
+
+// Run starts the container, applies migrations/001_init.sql, runs the package's
+// tests, and tears the container down. Call it from TestMain:
+//
+//	func TestMain(m *testing.M) { os.Exit(testdb.Run(m)) }
+func Run(m *testing.M) int {
+	ctx := context.Background()
+
+	migration, err := migrationPath()
+	if err != nil {
+		log.Printf("testdb: %v", err)
+		return 1
+	}
+
+	// The schema under test is the migration itself, not a copy of it.
+	container, err := tcmysql.Run(ctx, "mysql:8",
+		tcmysql.WithDatabase("wallet"),
+		tcmysql.WithUsername("wallet"),
+		tcmysql.WithPassword("wallet"),
+		tcmysql.WithScripts(migration),
+	)
+	if err != nil {
+		log.Printf("testdb: start mysql: %v", err)
+		return 1
+	}
+	defer func() {
+		if err := testcontainers.TerminateContainer(container); err != nil {
+			log.Printf("testdb: terminate mysql: %v", err)
+		}
+	}()
+
+	dsn, err := container.ConnectionString(ctx)
+	if err != nil {
+		log.Printf("testdb: connection string: %v", err)
+		return 1
+	}
+	DB, err = sql.Open("mysql", dsn)
+	if err != nil {
+		log.Printf("testdb: open: %v", err)
+		return 1
+	}
+	defer DB.Close()
+
+	if err := DB.PingContext(ctx); err != nil {
+		log.Printf("testdb: ping: %v", err)
+		return 1
+	}
+	return m.Run()
+}
+
+// migrationPath walks up to the module root rather than counting ".."s, so a
+// package at any depth gets the same file.
+func migrationPath() (string, error) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("working directory: %w", err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return filepath.Join(dir, "migrations", "001_init.sql"), nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", fmt.Errorf("no go.mod above %s", dir)
+		}
+		dir = parent
+	}
+}
