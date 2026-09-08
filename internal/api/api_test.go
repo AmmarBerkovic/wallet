@@ -17,22 +17,12 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(testdb.Run(m)) }
 
+// player seeds one funded player in a tenant of its own. Slice 5 needed the same
+// seed under a named tenant, so the body of this moved to seed.
 func player(t *testing.T, funds int64) (tenantID string, playerID uint64) {
 	t.Helper()
-	ctx := context.Background()
 	tenantID, playerID = fmt.Sprintf("tn_%s", t.Name()), 1
-
-	if _, err := testdb.DB.ExecContext(ctx,
-		`INSERT INTO players (tenant_id, player_id) VALUES (?, ?)`, tenantID, playerID); err != nil {
-		t.Fatalf("seed player: %v", err)
-	}
-	err := ledger.Record(ctx, testdb.DB, ledger.Entry{
-		TenantID: tenantID, PlayerID: playerID,
-		Type: "deposit", Amount: funds, Reference: "dep_1",
-	})
-	if err != nil {
-		t.Fatalf("seed funds: %v", err)
-	}
+	seed(t, tenantID, playerID, funds)
 	return tenantID, playerID
 }
 
