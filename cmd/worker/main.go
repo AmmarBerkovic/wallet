@@ -13,12 +13,14 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 
+	"github.com/AmmarBerkovic/wallet/internal/outbox"
 	"github.com/AmmarBerkovic/wallet/internal/provider"
 	"github.com/AmmarBerkovic/wallet/internal/withdrawal"
 )
 
-// The withdrawals table is the queue. A broker earns its place when a second
-// consumer appears that cannot poll the payment path's hottest table.
+// The withdrawals table is the queue for the payment path. The outbox is for
+// facts that leave this service, which is a different job and the only one a
+// broker is needed for.
 const idlePause = 500 * time.Millisecond
 
 // Rows stranded in submitting are asked about, not decided about. The grace
@@ -47,6 +49,11 @@ func main() {
 	// this system cares about is one of its behaviours.
 	client := provider.NewFake(provider.Succeeds)
 
+	// Publishing and committing cannot be atomic, so the relay moves messages
+	// that are already committed. It runs every pass, including the idle ones:
+	// the events still have to leave when there is nothing left to pay.
+	relay := outbox.Relay{Batch: 100}
+
 	log.Print("worker started")
 	for {
 		outcome, err := withdrawal.Pay(ctx, db, client)
@@ -58,6 +65,12 @@ func main() {
 			log.Printf("worker: %v", err)
 		case outcome != withdrawal.Idle:
 			log.Printf("worker: %s", outcome)
+		}
+
+		if sent, err := relay.Run(ctx, db, stdout{}); err != nil {
+			log.Printf("worker: relay: %v", err)
+		} else if sent > 0 {
+			log.Printf("worker: published %d", sent)
 		}
 
 		if outcome == withdrawal.Idle {
@@ -77,4 +90,14 @@ func main() {
 			}
 		}
 	}
+}
+
+// stdout stands in for the broker. The relay is written against an interface
+// precisely so that swapping this for Kafka is a change to one line of main and
+// to nothing else.
+type stdout struct{}
+
+func (stdout) Publish(_ context.Context, m outbox.Message) error {
+	log.Printf("published %s %s", m.Topic, m.Payload)
+	return nil
 }

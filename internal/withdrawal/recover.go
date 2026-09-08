@@ -42,7 +42,7 @@ func (r Recovery) Run(ctx context.Context, db *sql.DB, client provider.Client) (
 	switch {
 	case err == nil:
 		// It moved. The hold was the debit, so there is nothing to record.
-		if err := transition(ctx, db, j, "submitting", "paid"); err != nil {
+		if err := settle(ctx, db, j); err != nil {
 			return Unknown, err
 		}
 		return Paid, nil

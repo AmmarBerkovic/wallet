@@ -22,14 +22,14 @@ import (
 // between Run starting and Run returning.
 var DB *sql.DB
 
-// Run starts the container, applies migrations/001_init.sql, runs the package's
+// Run starts the container, applies every file in migrations/, runs the package's
 // tests, and tears the container down. Call it from TestMain:
 //
 //	func TestMain(m *testing.M) { os.Exit(testdb.Run(m)) }
 func Run(m *testing.M) int {
 	ctx := context.Background()
 
-	migration, err := migrationPath()
+	migrations, err := migrationPaths()
 	if err != nil {
 		log.Printf("testdb: %v", err)
 		return 1
@@ -42,7 +42,7 @@ func Run(m *testing.M) int {
 		tcmysql.WithDatabase("wallet"),
 		tcmysql.WithUsername("wallet"),
 		tcmysql.WithPassword("wallet"),
-		tcmysql.WithScripts(migration),
+		tcmysql.WithScripts(migrations...),
 	)
 	if err != nil {
 		log.Printf("testdb: start mysql: %v", err)
@@ -73,20 +73,28 @@ func Run(m *testing.M) int {
 	return m.Run()
 }
 
-// migrationPath walks up to the module root rather than counting ".."s, so a
-// package at any depth gets the same file.
-func migrationPath() (string, error) {
+// migrationPaths walks up to the module root rather than counting ".."s, so a
+// package at any depth gets the same files. Glob sorts, and the numbering is
+// what makes that ordering meaningful.
+func migrationPaths() ([]string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
-		return "", fmt.Errorf("working directory: %w", err)
+		return nil, fmt.Errorf("working directory: %w", err)
 	}
 	for {
 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return filepath.Join(dir, "migrations", "001_init.sql"), nil
+			found, err := filepath.Glob(filepath.Join(dir, "migrations", "*.sql"))
+			if err != nil {
+				return nil, fmt.Errorf("read migrations: %w", err)
+			}
+			if len(found) == 0 {
+				return nil, fmt.Errorf("no migrations in %s", dir)
+			}
+			return found, nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", fmt.Errorf("no go.mod above %s", dir)
+			return nil, fmt.Errorf("no go.mod above %s", dir)
 		}
 		dir = parent
 	}

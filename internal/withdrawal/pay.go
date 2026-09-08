@@ -3,10 +3,12 @@ package withdrawal
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
 	"github.com/AmmarBerkovic/wallet/internal/ledger"
+	"github.com/AmmarBerkovic/wallet/internal/outbox"
 	"github.com/AmmarBerkovic/wallet/internal/provider"
 )
 
@@ -54,7 +56,7 @@ func Pay(ctx context.Context, db *sql.DB, client provider.Client) (Outcome, erro
 
 	switch {
 	case err == nil:
-		if err := transition(ctx, db, j, "submitting", "paid"); err != nil {
+		if err := settle(ctx, db, j); err != nil {
 			return Unknown, err
 		}
 		return Paid, nil
@@ -124,21 +126,20 @@ func release(ctx context.Context, db *sql.DB, j job) error {
 		return err
 	}
 
-	if err := transition(ctx, tx, j, "submitting", "failed"); err != nil {
+	moved, err := transitioned(ctx, tx, j, "submitting", "failed")
+	if err != nil {
 		return err
+	}
+	if moved {
+		if err := publish(ctx, tx, j, TopicFailed); err != nil {
+			return err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("withdrawal: commit release %s: %w", j.withdrawalID, err)
 	}
 	return nil
-}
-
-// transition moves the row from one status to exactly one other, and treats
-// losing the race as a stop rather than an error.
-func transition(ctx context.Context, db execer, j job, from, to string) error {
-	_, err := transitioned(ctx, db, j, from, to)
-	return err
 }
 
 func transitioned(ctx context.Context, db execer, j job, from, to string) (bool, error) {
@@ -159,4 +160,61 @@ func transitioned(ctx context.Context, db execer, j job, from, to string) (bool,
 // execer is *sql.DB or *sql.Tx, for the same reason the ledger takes one.
 type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// Topics carry facts, in the past tense. A consumer cannot refuse something
+// that has already happened, which is the difference between publishing an
+// event and issuing a command.
+const (
+	TopicPaid   = "withdrawal.paid"
+	TopicFailed = "withdrawal.failed"
+)
+
+// settle marks the withdrawal paid and publishes the fact in one transaction.
+// Nothing reaches the ledger: the hold was the debit.
+func settle(ctx context.Context, db *sql.DB, j job) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("withdrawal: begin settle: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	moved, err := transitioned(ctx, tx, j, "submitting", "paid")
+	if err != nil {
+		return err
+	}
+	if !moved {
+		// Someone else resolved this row, so the event is theirs to publish.
+		// Making the transition is what earns the right to announce it, and it
+		// can only be made once.
+		return nil
+	}
+	if err := publish(ctx, tx, j, TopicPaid); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("withdrawal: commit settle %s: %w", j.withdrawalID, err)
+	}
+	return nil
+}
+
+// publish writes the event into the outbox, inside the transaction that made
+// the change. Outside it, this is the dual write.
+func publish(ctx context.Context, tx *sql.Tx, j job, topic string) error {
+	// An id, not a copy of the row. A message carrying the amount and status
+	// can be delivered after both have changed, and is then accurate about a
+	// moment that has passed. The consumer re-reads.
+	payload, err := json.Marshal(struct {
+		WithdrawalID string `json:"withdrawal_id"`
+	}{j.withdrawalID})
+	if err != nil {
+		return fmt.Errorf("withdrawal: payload for %s: %w", j.withdrawalID, err)
+	}
+
+	return outbox.Write(ctx, tx, outbox.Message{
+		TenantID: j.tenantID,
+		Topic:    topic,
+		Payload:  payload,
+	})
 }
