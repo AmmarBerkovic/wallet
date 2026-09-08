@@ -14,6 +14,11 @@ var (
 	// it; no money moved, and the hold can be released.
 	ErrRefused = errors.New("provider: payment refused")
 
+	// ErrNoPayment is the provider stating it has no record of this key. It is
+	// a definite negative — the money did not move — and the only answer other
+	// than a confirmed refusal that may release a hold.
+	ErrNoPayment = errors.New("provider: no payment for this key")
+
 	// ErrUnknown is a timeout, a 500, a dropped connection — anything that
 	// leaves us unable to say whether the money moved. It is not a failure.
 	// Treating it as one is how a system pays twice or loses a payment.
@@ -33,9 +38,11 @@ type Receipt struct {
 	ProviderRef string
 }
 
-// Client is the provider as this system needs it.
+// Client is the provider as this system needs it. Query is what makes an
+// unknown outcome recoverable: we ask what happened to our own key.
 type Client interface {
 	Pay(ctx context.Context, p Payment) (Receipt, error)
+	Query(ctx context.Context, key string) (Receipt, error)
 }
 
 // Behaviour is what the fake does when asked to pay.
@@ -60,9 +67,14 @@ const (
 type Fake struct {
 	Behaviour Behaviour
 
-	mu    sync.Mutex
-	moved map[string]Receipt // by idempotency key
-	calls int
+	// LookupUnavailable makes Query fail too: the provider is down, not merely
+	// slow, and even the question cannot be answered.
+	LookupUnavailable bool
+
+	mu      sync.Mutex
+	moved   map[string]Receipt // by idempotency key
+	calls   int
+	queries int
 }
 
 func NewFake(b Behaviour) *Fake {
@@ -108,4 +120,27 @@ func (f *Fake) Calls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
+}
+
+// Query asks what happened to one key, the way a real provider's lookup does.
+// Three answers again: it moved, it did not, or we still cannot say.
+func (f *Fake) Query(ctx context.Context, key string) (Receipt, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.queries++
+
+	if f.LookupUnavailable {
+		return Receipt{}, ErrUnknown
+	}
+	if receipt, ok := f.moved[key]; ok {
+		return receipt, nil
+	}
+	return Receipt{}, ErrNoPayment
+}
+
+// Queries reports how many lookups were made.
+func (f *Fake) Queries() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.queries
 }

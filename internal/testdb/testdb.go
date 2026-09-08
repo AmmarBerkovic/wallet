@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -33,6 +34,8 @@ func Run(m *testing.M) int {
 		log.Printf("testdb: %v", err)
 		return 1
 	}
+
+	pinDockerHost()
 
 	// The schema under test is the migration itself, not a copy of it.
 	container, err := tcmysql.Run(ctx, "mysql:8",
@@ -86,5 +89,15 @@ func migrationPath() (string, error) {
 			return "", fmt.Errorf("no go.mod above %s", dir)
 		}
 		dir = parent
+	}
+}
+
+// pinDockerHost names the Docker socket rather than letting it be discovered.
+// Go runs test packages in parallel, and concurrent discovery on Windows fails
+// for whichever process loses the race, reporting "rootless Docker is not
+// supported" — which is not the actual problem. Naming it removes the race.
+func pinDockerHost() {
+	if runtime.GOOS == "windows" && os.Getenv("DOCKER_HOST") == "" {
+		os.Setenv("DOCKER_HOST", "npipe:////./pipe/docker_engine")
 	}
 }

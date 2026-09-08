@@ -21,6 +21,10 @@ import (
 // consumer appears that cannot poll the payment path's hottest table.
 const idlePause = 500 * time.Millisecond
 
+// Rows stranded in submitting are asked about, not decided about. The grace
+// period keeps recovery off rows a live worker may still be waiting on.
+var recovery = withdrawal.Recovery{Stale: 30 * time.Second, Escalate: 15 * time.Minute}
+
 func main() {
 	dsn := os.Getenv("WALLET_DSN")
 	if dsn == "" {
@@ -57,6 +61,14 @@ func main() {
 		}
 
 		if outcome == withdrawal.Idle {
+			// Nothing new to pay, so look for something old to resolve.
+			if recovered, err := recovery.Run(ctx, db, client); err != nil {
+				log.Printf("worker: recovery: %v", err)
+			} else if recovered != withdrawal.Idle {
+				log.Printf("worker: recovered %s", recovered)
+				continue
+			}
+
 			select {
 			case <-ctx.Done():
 				log.Print("worker stopped")

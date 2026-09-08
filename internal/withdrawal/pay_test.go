@@ -10,13 +10,14 @@ import (
 	"github.com/AmmarBerkovic/wallet/internal/withdrawal"
 )
 
-// clearQueue parks anything earlier tests left pending. The worker claims any
-// pending withdrawal regardless of tenant — correctly, it is infrastructure and
-// not a request — so a test that runs it has to be the only one with work waiting.
+// clearQueue parks anything earlier tests left in flight. The worker and the
+// recovery both work across tenants — correctly, they are infrastructure and not
+// requests — so a test that runs either has to be the only one with work waiting.
 func clearQueue(t *testing.T) {
 	t.Helper()
 	if _, err := testdb.DB.ExecContext(context.Background(),
-		`UPDATE withdrawals SET status = 'needs_review' WHERE status = 'pending'`); err != nil {
+		`UPDATE withdrawals SET status = 'needs_review'
+		 WHERE status IN ('pending', 'submitting')`); err != nil {
 		t.Fatalf("clear queue: %v", err)
 	}
 }
