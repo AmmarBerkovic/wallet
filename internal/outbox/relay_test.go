@@ -14,13 +14,13 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(testdb.Run(m)) }
 
-// clearOutbox parks anything an earlier test left unpublished. The relay is
+// clearOutbox parks anything an earlier test left unpublished or set aside. The relay is
 // infrastructure and reads across tenants, correctly, so a test that runs one
 // has to be the only test with messages waiting.
 func clearOutbox(t *testing.T) {
 	t.Helper()
 	if _, err := testdb.DB.ExecContext(context.Background(),
-		`UPDATE outbox SET published_at = NOW(6) WHERE published_at IS NULL`); err != nil {
+		`UPDATE outbox SET published_at = NOW(6), failed_at = NULL WHERE published_at IS NULL`); err != nil {
 		t.Fatalf("clear outbox: %v", err)
 	}
 }

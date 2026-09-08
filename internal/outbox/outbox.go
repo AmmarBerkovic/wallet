@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 )
@@ -54,12 +55,22 @@ type Publisher interface {
 
 // Relay moves messages out of the table and into the broker.
 type Relay struct {
+	// MaxAttempts before a message is set aside so the ones behind it can
+	// move. This is protection against one message blocking the queue, not
+	// against an outage: a broker that is down will set aside everything it is
+	// offered, and the answer to that is that nothing is deleted and Replay
+	// takes a batch.
+	MaxAttempts int
+
 	// Batch caps one pass. Small enough that the rows below are not locked for
 	// long, since publishing happens with the lock held.
 	Batch int
 }
 
-const defaultBatch = 100
+const (
+	defaultBatch    = 100
+	defaultAttempts = 5
+)
 
 // Run publishes one batch and reports how many messages went out. The rows are
 // locked for the duration: publishing inside the transaction is what makes
@@ -74,6 +85,10 @@ func (r Relay) Run(ctx context.Context, db *sql.DB, p Publisher) (int, error) {
 	batch := r.Batch
 	if batch <= 0 {
 		batch = defaultBatch
+	}
+	attempts := r.MaxAttempts
+	if attempts <= 0 {
+		attempts = defaultAttempts
 	}
 
 	tx, err := db.BeginTx(ctx, nil)
@@ -91,6 +106,14 @@ func (r Relay) Run(ctx context.Context, db *sql.DB, p Publisher) (int, error) {
 		if err := p.Publish(ctx, m); err != nil {
 			// Nothing is marked. Whatever did reach the broker before this will
 			// be sent again, which is the cost of never losing one.
+			//
+			// The rollback comes first, because the attempt is recorded against
+			// the row this transaction is holding a lock on, and it has to
+			// survive the rollback to count for anything.
+			_ = tx.Rollback()
+			if markErr := attempted(ctx, db, m.ID, err, attempts); markErr != nil {
+				return 0, errors.Join(err, markErr)
+			}
 			return 0, fmt.Errorf("outbox: publish %d: %w", m.ID, err)
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -112,7 +135,7 @@ func unpublished(ctx context.Context, tx *sql.Tx, batch int) ([]Message, error) 
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, tenant_id, topic, message_key, payload
 		FROM outbox
-		WHERE published_at IS NULL
+		WHERE published_at IS NULL AND failed_at IS NULL
 		ORDER BY id
 		LIMIT ?
 		FOR UPDATE SKIP LOCKED`,

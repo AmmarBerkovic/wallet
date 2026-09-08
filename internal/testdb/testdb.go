@@ -54,7 +54,10 @@ func Run(m *testing.M) int {
 		}
 	}()
 
-	dsn, err := container.ConnectionString(ctx)
+	// parseTime, because the schema stores DATETIME(6) and the driver hands
+	// those back as bytes unless it is asked to parse them. Production DSNs need
+	// the same flag; it is a connection-string decision, not a code one.
+	dsn, err := container.ConnectionString(ctx, "parseTime=true")
 	if err != nil {
 		log.Printf("testdb: connection string: %v", err)
 		return 1

@@ -56,7 +56,7 @@ func Pay(ctx context.Context, db *sql.DB, client provider.Client) (Outcome, erro
 
 	switch {
 	case err == nil:
-		if err := settle(ctx, db, j); err != nil {
+		if _, err := settled(ctx, db, j); err != nil {
 			return Unknown, err
 		}
 		return Paid, nil
@@ -170,33 +170,45 @@ const (
 	TopicFailed = "withdrawal.failed"
 )
 
-// settle marks the withdrawal paid and publishes the fact in one transaction.
-// Nothing reaches the ledger: the hold was the debit.
-func settle(ctx context.Context, db *sql.DB, j job) error {
+// settled marks the withdrawal paid and publishes the fact in one transaction,
+// and reports whether this call was the one that did it. Nothing reaches the
+// ledger: the hold was the debit.
+//
+// From submitting, which is the worker and recovery, or from needs_review,
+// which is reconciliation finding out from the provider file what a person was
+// about to have to decide.
+func settled(ctx context.Context, db *sql.DB, j job) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("withdrawal: begin settle: %w", err)
+		return false, fmt.Errorf("withdrawal: begin settle: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	moved, err := transitioned(ctx, tx, j, "submitting", "paid")
+	result, err := tx.ExecContext(ctx, `
+		UPDATE withdrawals SET status = ?
+		WHERE tenant_id = ? AND withdrawal_id = ? AND status IN (?, ?)`,
+		"paid", j.tenantID, j.withdrawalID, "submitting", "needs_review")
 	if err != nil {
-		return err
+		return false, fmt.Errorf("withdrawal: settle %s: %w", j.withdrawalID, err)
 	}
-	if !moved {
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("withdrawal: rows affected for %s: %w", j.withdrawalID, err)
+	}
+	if rows != 1 {
 		// Someone else resolved this row, so the event is theirs to publish.
 		// Making the transition is what earns the right to announce it, and it
 		// can only be made once.
-		return nil
-	}
-	if err := publish(ctx, tx, j, TopicPaid); err != nil {
-		return err
+		return false, nil
 	}
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("withdrawal: commit settle %s: %w", j.withdrawalID, err)
+	if err := publish(ctx, tx, j, TopicPaid); err != nil {
+		return false, err
 	}
-	return nil
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("withdrawal: commit settle %s: %w", j.withdrawalID, err)
+	}
+	return true, nil
 }
 
 // publish writes the event into the outbox, inside the transaction that made
