@@ -19,7 +19,12 @@ type Message struct {
 	ID       uint64
 	TenantID string
 	Topic    string
-	Payload  json.RawMessage
+	// Key decides what stays in order relative to what. Messages sharing a key
+	// land in one partition and are delivered in the order they were written;
+	// messages with different keys have no ordering between them at all. The
+	// producer sets it, because this package does not know what the event means.
+	Key     string
+	Payload json.RawMessage
 }
 
 // Execer is *sql.DB or *sql.Tx, for the same reason the ledger takes one: the
@@ -32,8 +37,8 @@ type Execer interface {
 // Write appends one unpublished message.
 func Write(ctx context.Context, db Execer, m Message) error {
 	_, err := db.ExecContext(ctx, `
-		INSERT INTO outbox (tenant_id, topic, payload) VALUES (?, ?, ?)`,
-		m.TenantID, m.Topic, []byte(m.Payload))
+		INSERT INTO outbox (tenant_id, topic, message_key, payload) VALUES (?, ?, ?, ?)`,
+		m.TenantID, m.Topic, m.Key, []byte(m.Payload))
 	if err != nil {
 		return fmt.Errorf("outbox: write %s: %w", m.Topic, err)
 	}
@@ -105,7 +110,7 @@ func (r Relay) Run(ctx context.Context, db *sql.DB, p Publisher) (int, error) {
 // an open cursor would still be using it.
 func unpublished(ctx context.Context, tx *sql.Tx, batch int) ([]Message, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, tenant_id, topic, payload
+		SELECT id, tenant_id, topic, message_key, payload
 		FROM outbox
 		WHERE published_at IS NULL
 		ORDER BY id
@@ -121,7 +126,7 @@ func unpublished(ctx context.Context, tx *sql.Tx, batch int) ([]Message, error) 
 	for rows.Next() {
 		var m Message
 		var payload []byte
-		if err := rows.Scan(&m.ID, &m.TenantID, &m.Topic, &payload); err != nil {
+		if err := rows.Scan(&m.ID, &m.TenantID, &m.Topic, &m.Key, &payload); err != nil {
 			return nil, fmt.Errorf("outbox: scan: %w", err)
 		}
 		m.Payload = payload

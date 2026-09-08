@@ -215,6 +215,10 @@ func publish(ctx context.Context, tx *sql.Tx, j job, topic string) error {
 	return outbox.Write(ctx, tx, outbox.Message{
 		TenantID: j.tenantID,
 		Topic:    topic,
-		Payload:  payload,
+		// One player's events stay in order relative to each other, and nothing
+		// else needs to. Keying by tenant alone would put a large operator on one
+		// partition; keying by withdrawal would order nothing worth ordering.
+		Key:     fmt.Sprintf("%s/%d", j.tenantID, j.playerID),
+		Payload: payload,
 	})
 }

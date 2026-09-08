@@ -8,11 +8,13 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 
+	"github.com/AmmarBerkovic/wallet/internal/broker"
 	"github.com/AmmarBerkovic/wallet/internal/outbox"
 	"github.com/AmmarBerkovic/wallet/internal/provider"
 	"github.com/AmmarBerkovic/wallet/internal/withdrawal"
@@ -54,6 +56,16 @@ func main() {
 	// the events still have to leave when there is nothing left to pay.
 	relay := outbox.Relay{Batch: 100}
 
+	// The whole cost of putting a real broker behind the relay. Without an
+	// address the events are logged instead, which is enough to run the system
+	// on one machine and see what it would have published.
+	var publisher outbox.Publisher = stdout{}
+	if addrs := os.Getenv("WALLET_BROKERS"); addrs != "" {
+		kafka := broker.New(strings.Split(addrs, ",")...)
+		defer kafka.Close()
+		publisher = kafka
+	}
+
 	log.Print("worker started")
 	for {
 		outcome, err := withdrawal.Pay(ctx, db, client)
@@ -67,7 +79,7 @@ func main() {
 			log.Printf("worker: %s", outcome)
 		}
 
-		if sent, err := relay.Run(ctx, db, stdout{}); err != nil {
+		if sent, err := relay.Run(ctx, db, publisher); err != nil {
 			log.Printf("worker: relay: %v", err)
 		} else if sent > 0 {
 			log.Printf("worker: published %d", sent)
